@@ -1,0 +1,98 @@
+name: Compare MDTraj topology reconstruction on the GitHub merge
+on:
+  push:
+    branches: ['verify/dataframe-04cf1b8']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mdtraj/mdtraj
+          ref: 04cf1b82b7432ef43714e3cf6ecd912f93072d05
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify both parents
+        run: |
+          set -eu
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = 04cf1b82b7432ef43714e3cf6ecd912f93072d05
+          test "$(git rev-parse HEAD^1)" = 6e1a2ee1f36e8d410ef1d7837748bfdc6a97d09e
+          test "$(git rev-parse HEAD^2)" = 7a22cd6683d206d6ea09dc217c26c1f85019fa29
+          git diff --stat HEAD^1 HEAD
+          git diff --check HEAD^1 HEAD
+      - uses: mamba-org/setup-micromamba@v3
+        with:
+          environment-file: devtools/conda-envs/test.yaml
+          create-args: python=3.13
+      - name: Compile and install the merge
+        run: python -m pip install .
+      - name: Run the topology tests
+        run: pytest -q --tb=short tests/test_topology.py
+      - name: Compare atom tables, bonds, chain boundaries and runtime
+        run: |
+          python -I -u - <<'PY'
+          from pathlib import Path
+          import ast, gc, platform, statistics, time, subprocess, __future__
+          import numpy as np, pandas as pd
+          import mdtraj as md, mdtraj.core.topology as mod
+          src='mdtraj/core/topology.py'
+          print('ENV',platform.python_version(),np.__version__,pd.__version__,mod.__file__)
+          assert Path(mod.__file__).read_bytes()==Path(src).read_bytes()
+          orig=subprocess.check_output(['git','show','HEAD^1:'+src],text=True)
+          assert orig.replace('or c.n_atoms == 0','or c.n_residues == 0')==Path(src).read_text()
+          method=next(x for x in ast.walk(ast.parse(orig)) if isinstance(x,ast.FunctionDef) and x.name=='from_dataframe')
+          ns=vars(mod).copy()
+          exec(compile(ast.Module(body=[method],type_ignores=[]),'baseline','exec',flags=__future__.annotations.compiler_flag),ns)
+          funcs=[ns['from_dataframe'].__get__(None,md.Topology), md.Topology.from_dataframe]
+          def compare(pair,label):
+              built=[fn(*pair) for fn in funcs]
+              a,b=[t.to_dataframe() for t in built]
+              pd.testing.assert_frame_equal(a[0],b[0],check_exact=True)
+              np.testing.assert_array_equal(a[1],b[1])
+              assert [[(r.index,r.chain.index,r.name,r.resSeq,r.n_atoms) for r in t.residues] for t in built][0]==[(r.index,r.chain.index,r.name,r.resSeq,r.n_atoms) for r in built[1].residues]
+              if label is None:
+                  return
+              measured=[[],[]]
+              for r in range(6):
+                  for k in [r%2,1-r%2]:
+                      gc.collect()
+                      t=time.perf_counter_ns()
+                      obj=funcs[k](*pair)
+                      measured[k].append((time.perf_counter_ns()-t)/1e6)
+                      del obj
+              before,after=map(statistics.median,measured)
+              print('RESULT',label,'atoms',built[0].n_atoms,'residues',built[0].n_residues,'chains',built[0].n_chains,'ms',round(before,3),round(after,3),'speedup',round(before/after,3))
+          for name in ['1bpi.pdb','1vii_sustiva_water.pdb','GG-tip4pew.pdb','2EQQ.pdb']:
+              pair=md.load_pdb('tests/data/'+name,frame=0).topology.to_dataframe()
+              compare(pair,name)
+          def synthetic(nchains,perchain,perres):
+              t=md.Topology()
+              for i in range(nchains):
+                  chain=t.add_chain()
+                  for j in range(perchain):
+                      res=t.add_residue('ALA',chain,resSeq=j+1)
+                      prev=None
+                      for k in range(perres):
+                          atom=t.add_atom('X'+str(k),md.element.carbon,res)
+                          if prev is not None:
+                              t.add_bond(prev,atom)
+                          prev=atom
+              return t.to_dataframe()
+          for chains in (1,2,5,10):
+              for length in (1,2,5):
+                  for size in (1,2,3,6):
+                      compare(synthetic(chains,length,size),None)
+          print('CONTROL 48 synthetic topology cases matched')
+          for shape in [(1,3000,1),(3000,1,3),(1,300,3),(1,1500,3),(1,3000,3)]:
+              compare(synthetic(*shape),'synthetic-'+str(shape))
+          PY
+      - name: Run the upstream suite
+        if: always()
+        run: pytest -n logical --durations=10 tests/ -r fE --tb=short -q
